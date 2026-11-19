@@ -37,6 +37,8 @@ class audio_file_operator():
         return frame.T
 
     def detect_onsets(self,frames,multiplier):
+        # note: this doesnt quite work yet. It will often detect more onsets than there are, and occasionally less.
+
         onsets = []
         # finds the flux of every single frame, then runs through all of it and returns the indexes of the onset frames
         window = np.hanning(self.frame_length*int(multiplier))
@@ -44,13 +46,17 @@ class audio_file_operator():
         fft_frames = np.abs(np.fft.rfft(frames*window, axis=1))
 
         envelope = self.flux(fft_frames,len(fft_frames),peram="max")    # this envelope shows the energy output of the signal over time
+        envelope = np.insert(envelope,0,0)      # add a 0 in position 1 show that the spectral flux from frame -1 to 0 is 0.
         RMS_envelope = np.sqrt(np.mean(frames**2,axis = 1)) # this envelope shows the strength of the signal at any given moment
 
-        predicted_onsets = librosa.onset.onset_detect(onset_envelope=envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",wait = 1)
-        predicted_signal_increase = librosa.onset.onset_detect(onset_envelope=RMS_envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",wait = 1)
+        predicted_onsets = librosa.onset.onset_detect(onset_envelope=envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",delta = .07,pre_max = 3,post_max = 10,wait = 5)
+        # notes: th perameters at the end are really just tested educated guesses, and may have to be changed. At the moment, it has an issue of being
+        # too licensious with its onsets, often picking up background noise as onsets, such as a shuffle in the background
+        # the other current issue is that it will still 
+        predicted_signal_increase = librosa.onset.onset_detect(onset_envelope=RMS_envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",wait = 1,delta = .0125)
 
         for i in predicted_signal_increase:
-            if np.min(np.abs(predicted_onsets - i)) <= 2: # note: the 2 may have to be adjusted. It limits onsets to 2/sr*frame_size seconds
+            if np.min(np.abs(predicted_onsets - i)) <= 1: #limits onsets to 2/sr*frame_size seconds
                 #consider this part as seeing if any frame has both a large increase in energy from the last frame, and a large amount of energy in general
                 index = predicted_onsets[np.argmin(np.abs(predicted_onsets - i))]
 
