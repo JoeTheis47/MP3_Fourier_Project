@@ -26,7 +26,7 @@ class audio_file_operator():
 
         self.hop_length = int(hop_percent/100*self.frame_length) # giving a hop percent makes the hop length this
 
-        self.onsets = self.detect_onsets(self.other_frames,len(self.other_frames[0])//len(self.frames[0])) # onsets has some issues. FIX!
+        self.onsets = self.detect_onsets(frames = self.other_frames,multiplier = len(self.other_frames[0])//len(self.frames[0]),frame_length= self.frame_length,hop_length= self.hop_length,sr = self.sr) # onsets has some issues. FIX!
         self.onset_frames = self.onset_frames_loader(self.frames,self.onsets)
         
         self.f0 = self.f0_()    # the root frequency of whatever note is played
@@ -35,33 +35,56 @@ class audio_file_operator():
         # a function to break the signal into frames
         frame = librosa.util.frame(segment,frame_length=self.frame_length * multiplier,hop_length=self.hop*multiplier)
         return frame.T
-
-    def detect_onsets(self,frames,multiplier):
+    
+    @staticmethod
+    def detect_onsets(frames,multiplier,frame_length,sr,hop_length):
         # note: this doesnt quite work yet. It will often detect more onsets than there are, and occasionally less.
+
+        def RMS_change(frame):
+            return np.diff(np.sqrt(np.mean(frame**2,axis = 1)),axis = 0)
+
+        def flux(frame,frame_begin = 1,peram = None):
+            # determines the spectral flux coming from a matrix of samples
+
+            if frame_begin < 1:
+                frame_begin = 1
+
+            dev = np.diff(frame,axis = 0)
+
+            if peram is not None:
+
+                if peram == "abs":
+                    dev = np.abs(dev)
+                elif peram == "max":
+                    dev = np.maximum(dev,0)
+
+            return np.sum(dev,axis = 1)
 
         onsets = []
         # finds the flux of every single frame, then runs through all of it and returns the indexes of the onset frames
-        window = np.hanning(self.frame_length*int(multiplier))
+        window = np.hanning(frame_length*int(multiplier))
         # because the onsets require more content in a frame to accurately detect one, Ive included a multiplier to automatically correct for it
         fft_frames = np.abs(np.fft.rfft(frames*window, axis=1))
 
-        envelope = self.flux(fft_frames,len(fft_frames),peram="max")    # this envelope shows the energy output of the signal over time
-        envelope = np.insert(envelope,0,0)      # add a 0 in position 1 show that the spectral flux from frame -1 to 0 is 0.
-        RMS_envelope = np.sqrt(np.mean(frames**2,axis = 1)) # this envelope shows the strength of the signal at any given moment
+        envelope = flux(frame = fft_frames,peram="max")    # this envelope shows the energy output of the signal over time
+        RMS_envelope = RMS_change(frames) # this envelope shows the strength of the signal at any given moment
 
-        predicted_onsets = librosa.onset.onset_detect(onset_envelope=envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",delta = .07,pre_max = 3,post_max = 10,wait = 5)
-        # notes: th perameters at the end are really just tested educated guesses, and may have to be changed. At the moment, it has an issue of being
+        predicted_onsets = librosa.onset.onset_detect(onset_envelope=envelope,sr=sr, hop_length=hop_length*multiplier,units="frames",delta = .07,pre_max = 3,post_max = 10,wait = 5)
+        # notes: the perameters at the end are really just tested educated guesses, and may have to be changed. At the moment, it has an issue of being
         # too licensious with its onsets, often picking up background noise as onsets, such as a shuffle in the background
         # the other current issue is that it will still 
-        predicted_signal_increase = librosa.onset.onset_detect(onset_envelope=RMS_envelope,sr=self.sr, hop_length=self.hop_length*multiplier,units="frames",wait = 1,delta = .0125)
+        predicted_signal_increase = librosa.onset.onset_detect(onset_envelope=RMS_envelope,sr=sr, hop_length=hop_length*multiplier,units="frames",wait = 1,delta = .0125)
 
         for i in predicted_signal_increase:
-            if np.min(np.abs(predicted_onsets - i)) <= 1: #limits onsets to 2/sr*frame_size seconds
+            try:
+                if np.min(np.abs(predicted_onsets - i)) <= 1: #limits onsets to 1/sr*frame_size seconds
                 #consider this part as seeing if any frame has both a large increase in energy from the last frame, and a large amount of energy in general
-                index = predicted_onsets[np.argmin(np.abs(predicted_onsets - i))]
+                    index = predicted_onsets[np.argmin(np.abs(predicted_onsets - i))]
 
-                if np.intersect1d(onsets,index).size == 0:
-                    onsets.append(index)    # make sure you dont accidentally take the same onset twice
+                    if np.intersect1d(onsets,index).size == 0:
+                        onsets.append(index)    # make sure you dont accidentally take the same onset twice
+            except:
+                break
 
         return np.array(onsets) * multiplier
 
@@ -73,6 +96,9 @@ class audio_file_operator():
             for j in range(0,self.frames_analyzed):
                 if i + j < len(frames):
                     extent = frames[i+j] # onset index + [0:frames_analyzed]
+                    # one interesting note: when loading frames, the frames at which the onset occurs tend to be very choatic
+                    # maybe consider implementing 1:frames_analyzed instead, or something. Every extra frame means there needs to be 
+                    # more time between onsets, so that must be balanced
                 else:
                     break
 
@@ -82,13 +108,13 @@ class audio_file_operator():
                 segment.append(np.abs(np.fft.rfft(extent*self.window))) # pack all the frames into one segment
 
             onset_frames.append(np.log1p(segment/(np.max(segment) + 1e-8))) # pack all the segments into one output of size [onsets,frames_analyzed,frame_len]
-        
+    
         return np.array(onset_frames)
 
 
     def f0_(self):
-        # this whole thing is because librosas PYIN can produce octave errors, which is not good, but it has a very accurate frequency estimation
-        # otherwise. 
+        # this whole thing is because librosas PYIN can produce octave errors, which is not good, 
+        # but otherwise, it has a very accurate frequency estimation. 
 
         deep_model = model.model(frames_analyzed=self.frames_analyzed)
 
@@ -97,19 +123,20 @@ class audio_file_operator():
         deep_model.eval() # this means: dont change the deep model in this next part
 
         with torch.no_grad(): # SERIOUSLY, DONT CHANGE THE DEEP MODEL
-            prediction = deep_model(torch.tensor(np.array(self.onset_frames)).float()).squeeze() # here is our actual prediction part
+            prediction = deep_model(torch.tensor(np.array(self.onset_frames)).float()) # here is our actual prediction part
 
         fo,_,_ = librosa.pyin(self.y,frame_length=self.frame_length,sr = self.sr,fmin = self.fmin,fmax = self.fmax,hop_length = self.hop,center=False,fill_na=None)
-        # ok, so as a note: the deep model created earlier does work remarkably well. However, librosa will be more accurate in general, 
-        # because it uses autocorrelation, which will be a much more accurate estimation of the root frequency. So  use the model to 
-        # give a rough estimation of the root frequency, then use librosa to hone that in
+        # ok, so as a note: the deep model created earlier does work remarkably well, usually sitting +-3 Hz.
+        # However, librosa will be more accurate in general, because it uses autocorrelation, but it will have octave issues
+        # So this uses the model to give a rough estimation of the root frequency, then use librosa to hone that in
         
         guessed_f0 = []
 
-        root_freq_est = (2**prediction *440).detach().cpu().numpy() # the model returns the log(f0/440) for ... reasons. Thats right. You know what! Who wrote this program?
+        root_freq_est = (2**prediction.reshape(-1) *440).detach().cpu().numpy() # the model returns the log(f0/440) for ... reasons. Thats right. You know what! Who wrote this program?
         # Its on a need to know basis. Think it through if you want to
+
         for i in range(0,len(self.onsets)):
-            index = self.stable(fo[self.onsets[i]:self.onsets[i]+25])   # +25 means the amount of frames we want to check for consistency, i.e.
+            index = self.stable(fo[self.onsets[i]:self.onsets[i]+10])   # +25 means the amount of frames we want to check for consistency, i.e.
             # the amount of time we think the note will be stable. as a note, this is primarily for testing purposes, and will have to be lowered later on
 
             if not index :
@@ -141,27 +168,6 @@ class audio_file_operator():
             if np.all(np.abs(np.diff(segment)) / segment[:-1] <= tolerance):
                 stable_idx.append(i-2)
         return stable_idx
-
-    def flux(self,frame,frame_end,frame_begin = 1,peram = None):
-        # determines the spectral flux coming from a matrix of samples
-
-        s_flux = []
-        if frame_begin < 1:
-            frame_begin = 1
-
-        for i in range(frame_begin,frame_end):
-            dev = frame[i] - frame[i-1]
-
-            if peram is not None:
-
-                if peram == "abs":
-                    dev = np.abs(dev)
-                elif peram == "max":
-                    dev = np.maximum(dev,0)
-
-            s_flux.append(np.sum(dev))
-
-        return s_flux
 
     def higher_harmonics_list(self,segment,f0,harmonics_observed = 20):
         # returns the indexes in an rfft of the segment where the root frequency and harmonics up to harmonics_served are located
