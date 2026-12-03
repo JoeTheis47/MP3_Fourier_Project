@@ -37,17 +37,15 @@ class audio_file_operator():
         return frame.T
     
     @staticmethod
-    def detect_onsets(frames,multiplier,frame_length,sr,hop_length):
+    def detect_onsets(frames,multiplier,frame_length):
         # note: this doesnt quite work yet. It will often detect more onsets than there are, and occasionally less.
 
         def RMS_change(frame):
-            return np.diff(np.sqrt(np.mean(frame**2,axis = 1)),axis = 0)
+            return np.maximum(np.diff(np.sqrt(np.mean(frame**2,axis = 1)),axis = 0),0) # as a note: the maximum part of this is a little
+        # expiramental. it seems to prevent onsets from a simple decrease in the rate of RMS decrease
 
-        def flux(frame,frame_begin = 1,peram = None):
+        def flux(frame,peram = None):
             # determines the spectral flux coming from a matrix of samples
-
-            if frame_begin < 1:
-                frame_begin = 1
 
             dev = np.diff(frame,axis = 0)
 
@@ -57,9 +55,23 @@ class audio_file_operator():
                     dev = np.abs(dev)
                 elif peram == "max":
                     dev = np.maximum(dev,0)
-
             return np.sum(dev,axis = 1)
-
+        
+        def local_max(array,post_max = 10,pre_max = 6):
+            true_onsets = []
+            decay_list = array
+            while len(decay_list) > 0:
+                observed_onset = decay_list[0]
+                while True:
+                    close_onst = [j for j in decay_list if -pre_max <= j - observed_onset <= post_max]
+                    result = close_onst[np.argmax([envelope[j] for j in close_onst])]
+                    if result == observed_onset:
+                        break
+                    observed_onset = result
+                decay_list = [j for j in decay_list if result + post_max < j or j < result - pre_max]
+                true_onsets.append(result)
+            return true_onsets
+            
         onsets = []
         # finds the flux of every single frame, then runs through all of it and returns the indexes of the onset frames
         window = np.hanning(frame_length*int(multiplier))
@@ -67,24 +79,25 @@ class audio_file_operator():
         fft_frames = np.abs(np.fft.rfft(frames*window, axis=1))
 
         envelope = flux(frame = fft_frames,peram="max")    # this envelope shows the energy output of the signal over time
-        RMS_envelope = RMS_change(frames) # this envelope shows the strength of the signal at any given moment
+        envelope = np.insert(envelope,0,0)
 
-        predicted_onsets = librosa.onset.onset_detect(onset_envelope=envelope,sr=sr, hop_length=hop_length*multiplier,units="frames",delta = .07,pre_max = 3,post_max = 10,wait = 5)
-        # notes: the perameters at the end are really just tested educated guesses, and may have to be changed. At the moment, it has an issue of being
-        # too licensious with its onsets, often picking up background noise as onsets, such as a shuffle in the background
-        # the other current issue is that it will still 
-        predicted_signal_increase = librosa.onset.onset_detect(onset_envelope=RMS_envelope,sr=sr, hop_length=hop_length*multiplier,units="frames",wait = 1,delta = .0125)
+        RMS_envelope = RMS_change(np.array(frames)) # this envelope shows the strength of the signal at any given moment
+        RMS_envelope = np.insert(RMS_envelope,0,0)
+
+        predicted_onsets,_ = scipy.signal.find_peaks(envelope,height = .055,distance = 5)
+        predicted_onsets = local_max(predicted_onsets,post_max=10,pre_max=6)
+        # as a note for all these perameters: wait is how long between strikes to detect another, delta is the minimum value something needs 
+        # to be to be an onset and pre_max is how many frames back to look for a larger onset. post_max shouldnt be necessary
+        predicted_signal_increase,_ = scipy.signal.find_peaks(RMS_envelope,height = .025,distance = 1)
 
         for i in predicted_signal_increase:
-            try:
+            if len(predicted_onsets)!= 0 and len(predicted_onsets) != 0:
                 if np.min(np.abs(predicted_onsets - i)) <= 1: #limits onsets to 1/sr*frame_size seconds
                 #consider this part as seeing if any frame has both a large increase in energy from the last frame, and a large amount of energy in general
                     index = predicted_onsets[np.argmin(np.abs(predicted_onsets - i))]
 
                     if np.intersect1d(onsets,index).size == 0:
                         onsets.append(index)    # make sure you dont accidentally take the same onset twice
-            except:
-                break
 
         return np.array(onsets) * multiplier
 
