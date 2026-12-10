@@ -159,7 +159,7 @@ class audio_file_operator():
                 correction = [np.log2(root_freq_est[i]/fo[self.onsets[i]+j]) for j in index]    #this is a correction term
                 # log2 is to put it into a linear scale, and then look at their ratio in that linear scale
 
-                if not np.any(np.abs(correction - np.round(correction)) < .15): # if the difference of the linear scale correction to its 
+                if not np.any(np.abs(correction - np.round(correction)) < .3): # if the difference of the linear scale correction to its 
                     # hypothetical perfect harmonic (which would be an integer, as a multiple of the root) is too big, then
                     guessed_f0.append(root_freq_est[i]) # default to the model if the consistent note is not at all close to the model
                 else:
