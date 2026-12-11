@@ -1,0 +1,143 @@
+import sounddevice as sd
+import numpy as np
+import queue
+import threading
+import scipy
+import matplotlib.pyplot as plt
+
+sr = 44100
+chunk_size = 1024
+hop_percent = 50        # this means that 50 percent overlap, so double the chunk_size to get a frame total
+frames = []
+raw_data = np.zeros(1024)
+running_onset = []
+fft_frames = []
+spec_flux= [0]
+RMS_frames = [0]
+counter = 0
+queue_full_counter = 0
+
+audio_queue = queue.Queue(maxsize = 86) # about 2 secs of audio
+def RMS_change(frame,frame_prev):
+    return max(0,np.sqrt(np.mean(frame**2)) - np.sqrt(np.mean(frame_prev**2))) # as a note: the maximum part of this is a little
+    # experimental. it seems to prevent onsets from a simple decrease in the rate of RMS decrease
+
+def flux(frame,frame_prev):
+    # determines the spectral flux coming from a matrix of samples
+    dev = frame - frame_prev
+    return np.sum(np.maximum(dev,0))/len(frame)
+
+def local_max(onset_list,envelope,post_max = 10,pre_max = 6):
+    true_onsets = []
+    decay_list = onset_list
+    while len(decay_list) > 0:
+        observed_onset = decay_list[0]
+        while True:
+            close_onst = [j for j in decay_list if -pre_max <= j - observed_onset <= post_max]
+            result = close_onst[np.argmax([envelope[j] for j in close_onst])]
+            if result == observed_onset:
+                break
+            observed_onset = result
+        decay_list = [j for j in decay_list if result + post_max < j or j < result - pre_max]
+        true_onsets.append(result)
+    return true_onsets
+
+def onset_detection(frames_RMS,frames_flux):
+        # note: this doesnt quite work yet. It will often detect more onsets than there are, and occasionally less.
+
+    onsets = []
+    # finds the flux of every single frame, then runs through all of it and returns the indexes of the onset frames
+    # because the onsets require more content in a frame to accurately detect one, Ive included a multiplier to automatically correct for it
+    predicted_onsets,_ = scipy.signal.find_peaks(frames_flux,height = .03,distance = 5)
+    predicted_onsets = local_max(predicted_onsets,frames_flux,post_max=10,pre_max=6)
+
+    predicted_signal_increase,_ = scipy.signal.find_peaks(frames_RMS,height = .005,distance = 1)
+
+    for i in predicted_signal_increase:
+        if len(predicted_onsets)!= 0 and len(predicted_signal_increase) != 0:
+            if np.min(np.abs(predicted_onsets - i)) <= 1: #limits onsets to 1/sr*frame_size seconds
+            #consider this part as seeing if any frame has both a large increase in energy from the last frame, and a large amount of energy in general
+                index = predicted_onsets[np.argmin(np.abs(predicted_onsets - i))]
+
+                if np.intersect1d(onsets,index).size == 0:
+                    onsets.append(index)    # make sure you dont accidentally take the same onset twice
+    return np.array(onsets)
+
+
+def callback(indata, frames, time, status):
+    global queue_full_counter
+    try:
+        audio_queue.put_nowait(indata.copy())
+    except queue.Full:
+        queue_full_counter += 1
+        pass
+
+def detect_onset():
+    global frames
+    global running_onset
+    global raw_data
+    global fft_frames
+    global counter
+    global RMS_frames
+    global spec_flux
+    max_frames = 70
+    last_onset = 0
+    
+    while True:
+        input = audio_queue.get()
+        if input is None:
+            break
+        else:
+            pass
+        onsets = [-1] # i dont know why, but onsets has to be set to something in a list
+        counter += 1
+        if len(frames) > 1:     # remember to keep 2 frames for onset detection
+            spec_flux.append(flux(fft_frames[-1],fft_frames[-2]))   # the flux and RMS are consistent. So just append the most
+            RMS_frames.append(RMS_change(frames[-1],frames[-2]))    # recent frames flux and RMS
+            if counter >= 6:        # only run through all this every 6 frames
+                counter = 0
+                min_frame= int(max(last_onset - 12,len(frames) - max_frames,0)) # the absolute minimum frame to be analyzed from. Its designated
+                # as such to both cap it at a certain amount, but also to only analyze the frames around onsets (because we can "effectively"
+                # restart our count at that point)
+                onsets = onset_detection(RMS_frames[min_frame:],spec_flux[min_frame:])
+                if len(onsets) != 0:
+                    onsets =  [i + min_frame for i in onsets if 6 < i < len(RMS_frames) - min_frame - 10]   # this change in onset causes the next if statement
+                            # take onsets that are not 10 frames from the start (not enough context from those)
+                running_onset = np.sort(np.unique(np.concatenate((running_onset,onsets))))
+                if len(running_onset) != 0:
+                    last_onset = running_onset[-1]
+                # this replaces the onsets in running onset that could be replaced by onsets. SO its a rolling, constantly updating onset tracker, but only
+                # analyzes the most recent onsets. Issue: it has no way of filtering out bad onsets atm
+
+        frames.append(np.concatenate((raw_data[-1].flatten(),input.flatten())))
+        window = np.hanning(len(frames[-1]))
+        fft_stuff = np.abs(np.fft.rfft(frames[-1]*window))
+        fft_frames.append(fft_stuff) # just a test, but what happens if you normalize each frame as it comes through? THat could yeild interesting results
+        raw_data = np.concatenate((raw_data,input.flatten()))    # its a 50% overlap, so we're taking 1024 frames, then just appending them to the previous. See above
+
+
+processing_thread = threading.Thread(target = detect_onset)
+processing_thread.start()
+print("thread starting")
+
+try:
+    with sd.InputStream(callback=callback,blocksize=chunk_size,samplerate=sr,channels = 1):
+        while True:
+            sd.sleep(100)
+except KeyboardInterrupt:
+    print("code finished")
+finally:
+    audio_queue.put(None)
+    processing_thread.join()
+
+print(f"onsets detected: {running_onset}")
+print(f"total analyzed frames: {len(frames)}")
+print(f"frames dropped: {queue_full_counter}")
+predicted_onsets,_ = scipy.signal.find_peaks(spec_flux,height = .05,distance = 5)
+predicted_signal_increase,_ = scipy.signal.find_peaks(RMS_frames,height = .007,distance = 1)
+print(predicted_onsets)
+print(predicted_signal_increase)
+fig, (ax0, ax1) = plt.subplots(nrows=2, sharex='all', tight_layout=True)
+ax0.plot(spec_flux)
+ax1.plot(RMS_frames)
+plt.show()
